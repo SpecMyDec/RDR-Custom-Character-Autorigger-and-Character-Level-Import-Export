@@ -1,0 +1,23 @@
+# Game data: never commit anything from the game
+*.iso
+*.ISO
+*.dat
+*.DAT
+*.rsc
+*.xrsc
+*.rnt
+*.xrnt
+*.mod
+*.xmod
+*.tex
+*.xtex
+*.skel
+*.cr
+*.anim
+*.strtbl
+samples/
+
+# Builds and caches
+__pycache__/
+*.pyc
+*.zip
