@@ -10,6 +10,9 @@ RDR-XBERecomp PC port):
   it; *Update RDR Weights to Skeleton* redoes the weights after you move joints.
 - **Levels**: import a level's bundle (meshes, textures, collision, spawn points, paths, boxes), edit it, and export
   it back for either platform.
+- **Animations**: put FBX animations from other rigs (Unity humanoid, Mixamo, Biped, another RDR character) onto
+  an RDR character, with feet kept planted, and export a character's animation as an FBX that RDR Modding Studio
+  imports into the game.
 - **Models and textures**: `.mod` / `.xmod` (versions 2.00 / 2.10 / 2.12, byte-exact on every shipped model it reads),
   `.tex` / `.xtex`, `.skel`.
 
@@ -30,7 +33,7 @@ the Xbox recomp.
 
 INSTALL
   1. Blender > Edit > Preferences > Add-ons > (arrow menu) Install from Disk...
-  2. Pick "io_rdr_revolver-0.19.0.zip" and tick the add-on to enable it.
+  2. Pick the downloaded "io_rdr_revolver-<version>.zip" and tick the add-on to enable it.
   3. Optional: in the add-on's preferences, set "Character files" to a folder holding extracted .skel and .cr
      files. The importer looks there for skeletons it cannot find beside a model.
   It does not clash with Dummiesman's Angel Studios add-on; both can be enabled.
@@ -48,12 +51,15 @@ MENUS IT ADDS
     Red Dead Revolver bundle (.xrsc / .rsc)           a compiled character or level bundle (keep its .xrnt/.rnt
                                                       beside it): meshes, textures, weights, one armature
     (.xtex / .tex textures import directly too)
+    Animation onto RDR character (.fbx)               FBX animations put on the selected RDR character, one action
+                                                      each (needs an RDR character selected)
   File > Export
     Red Dead Revolver (.mod / .xmod)                  a single model, version 2.12 / 2.10 / 2.00
     Red Dead Revolver folder (models + textures)      the selected meshes joined into one model + its textures
     Red Dead Revolver character bundle (.xrsc / .rsc) a character, ready for the game
     Red Dead Revolver level bundle (.xrsc)            an edited level (Xbox)
     Red Dead Revolver skeleton (.skel)                the active armature as a .skel
+    RDR character animation for RDR Studio (.fbx)     the selected character's playing action, its own bones only
   Object
     Make RDR Skeleton for Model                        fit an RDR skeleton to your own model and weight it
     Update RDR Weights to Skeleton                     redo the weights after you move joints in Edit Mode
@@ -73,6 +79,15 @@ MAKING A CHARACTER (summary; RESEARCH.md section 15 has every step)
      It writes everything into a new folder named after the code.
   Tips: join your parts into one object; keep textures at 512 or below (PS2: 256, done for you); always copy the
   .xrsc and .xrnt (or .rsc and .rnt) together.
+
+PUTTING AN ANIMATION ON A CHARACTER
+  1. Import the character with the bundle importer and select it (its armature or its mesh).
+  2. 3D view sidebar (N) > RDR tab > Import FBX Animations onto This. Pick one or many .fbx files. Each becomes an
+     action named <armature>_<file> (switch between them in Dope Sheet > Action Editor). "Keep feet planted" fits
+     the legs to the character; "In place" removes the walk-away.
+  3. To take one into the game: play that action, then Export Animation for RDR Studio (.fbx), and import that file
+     in RDR Modding Studio's Animations tab. Use this export rather than Blender's own FBX export: that one adds
+     extra "_end" bones and faces the character the other way.
 
 EDITING A LEVEL (Xbox)
   Import lvl_<name>.xrsc (keep lvl_<name>.xznes beside it so meshes get names), edit, select any NEW meshes, then

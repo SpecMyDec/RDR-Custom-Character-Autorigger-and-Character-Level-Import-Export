@@ -9,7 +9,7 @@ so its imports and these line up.
 bl_info = {
     "name": "Red Dead Revolver models (.mod / .xmod)",
     "author": "RDR-ModTools",
-    "version": (0, 19, 0),
+    "version": (0, 31, 5),
     "blender": (3, 6, 0),
     "location": "File > Import / Export > Red Dead Revolver",
     "description": "Import and export Red Dead Revolver .mod / .xmod models (2.00, 2.10, 2.12) with their .skel",
@@ -121,8 +121,13 @@ def reference_level(stem: str, ps2: bool) -> str:
     ref_path = ref_path.rstrip('\\/') if ref_path else ''
     if not ref_path or not os.path.exists(ref_path):
         return ''
+    key = (ref_path.lower(), stem.lower(), bool(ps2))
+    got = _REFERENCE_LEVELS.get(key)
+    if got is not None and (got == '' or os.path.isfile(got)):
+        return got                                  # copied out already (or the game has no such level)
     _arch, files = disc.level_files(disc.open_reference(ref_path), stem, ps2)
     if not files:
+        _REFERENCE_LEVELS[key] = ''
         return ''
     out = os.path.join(tempfile.gettempdir(), 'rdr_reference', 'ps2' if ps2 else 'xbox', stem)
     os.makedirs(out, exist_ok=True)
@@ -130,7 +135,11 @@ def reference_level(stem: str, ps2: bool) -> str:
         with open(os.path.join(out, name), 'wb') as f:
             f.write(data)
     bundle = [n for n in files if n.lower() == stem.lower() + ('.rsc' if ps2 else '.xrsc')]
-    return os.path.join(out, bundle[0]) if bundle else ''
+    _REFERENCE_LEVELS[key] = os.path.join(out, bundle[0]) if bundle else ''
+    return _REFERENCE_LEVELS[key]
+
+
+_REFERENCE_LEVELS = {}  # (reference, level, ps2) -> its copied-out bundle ('' none): each looked up once a session
 
 
 def find_skeleton(model_path, extra_dirs=()):
@@ -277,6 +286,39 @@ def image_from_texture(name, t):
     image.pack()
     image['rdr_texture'] = name
     return image
+
+
+def export_uv_layers(me):
+    """(first, second) UV map to export: the first the one Blender draws the textures with (its render UV map: a
+    model from elsewhere often carries several, the one shown not the first -- exporting the first put every texture
+    in the wrong place), the second UVMap2 (an RDR model's) or the next one."""
+    layers = list(me.uv_layers)
+    if not layers:
+        return None, None
+    uv1 = next((l for l in layers if l.active_render), layers[0])
+    rest = [l for l in layers if l != uv1]
+    uv2 = next((l for l in rest if l.name == 'UVMap2'), rest[0] if rest else None)
+    return uv1, uv2
+
+
+def material_uses_alpha(bmat) -> bool:
+    """Whether a material draws its picture see-through in Blender: an image's alpha feeding its shader's Alpha (or
+    a Mix / Transparent shader). Without that Blender shows it solid, and so must the game: a picture's alpha
+    (left over in textures from elsewhere) cut holes in walls and floors."""
+    if bmat is None or not bmat.use_nodes or bmat.node_tree is None:
+        return False
+    for n in bmat.node_tree.nodes:
+        if n.type == 'BSDF_TRANSPARENT':
+            return True
+        if n.type == 'BSDF_PRINCIPLED':
+            a = n.inputs.get('Alpha')
+            if a is not None and (a.links or a.default_value < 0.999):
+                return True
+        if n.type == 'TEX_IMAGE':
+            out = n.outputs.get('Alpha')
+            if out is not None and out.links:
+                return True
+    return False
 
 
 def texture_pixels(image):
@@ -998,7 +1040,15 @@ def material_textures(bmat):
     if image is not None and (not names or image.get('rdr_texture') not in (None, names[0])):
         # the image shown wins over a name remembered from an import the material no longer shows
         names = [image.get('rdr_texture') or os.path.splitext(image.name)[0]]
+    if _SOLID_TWINS and names and names[0].lower() in _SOLID_TWINS and not material_uses_alpha(bmat):
+        # a picture this level draws see-through on some meshes and solid on others: the solid ones take a twin of
+        # it written without alpha (<name>_s), the see-through ones keep it with its alpha
+        stem, ext = os.path.splitext(names[0])
+        names = [stem + '_s' + ext] + names[1:]
     return [safe_name(t) for t in names]
+
+
+_SOLID_TWINS = set()  # set during a level export: texture names its materials use both see-through and solid
 
 
 def material_of(bmat):
@@ -1111,8 +1161,7 @@ def export_model(context, path, obs, version, mode, skeleton_path, attach_bone='
             mw = export_matrix(ob, keep_location, anchor)
             nm = mw.to_3x3().inverted_safe().transposed()
             mirrored = mw.to_3x3().determinant() < 0
-            uv1 = me.uv_layers[0] if len(me.uv_layers) > 0 else None
-            uv2 = me.uv_layers[1] if len(me.uv_layers) > 1 else None
+            uv1, uv2 = export_uv_layers(me)
             col = me.color_attributes.active_color if hasattr(me.color_attributes, 'active_color') else None
             if col is None and len(me.color_attributes):
                 col = me.color_attributes[0]
@@ -1452,7 +1501,8 @@ class EXPORT_OT_rdr_folder(bpy.types.Operator):
                                           'replace the character named above, no files copied')
     level_source: StringProperty(name='Level bundle', subtype='FILE_PATH',
                                  description='The lvl_<name>.xrsc the level was imported from. Empty: the one the '
-                                             'scene\'s level meshes came from')
+                                             'scene\'s level meshes came from -- or, when no level was imported, a '
+                                             'brand-new level named by "Level name" (from no level bundle)')
     level_texture_size: EnumProperty(
         name='New texture size', default='256',
         description='The largest side of a texture added to a level (the shipped levels use 64 to 256, rarely 512): '
@@ -1464,7 +1514,10 @@ class EXPORT_OT_rdr_folder(bpy.types.Operator):
                     'the level is built over that platform\'s own copy of it (their chunks are numbered differently): '
                     'read from the unedited game set below, or the bundle picked under it',
         items=[('PS2', '.rsc (PS2)', 'lvl_<name>.rsc and .znes, for the PS2 Mod Builder'),
-               ('XBOX', '.xrsc (Xbox)', 'lvl_<name>.xrsc and .xznes, for the recomp\'s mods folder')])
+               ('XBOX', '.xrsc (Xbox)', 'lvl_<name>.xrsc and .xznes, for the recomp\'s mods folder'),
+               ('BOTH', 'Both', 'Both, each into a folder of its own (PS2, Xbox): lvl_<name>.rsc + .znes for the PS2 and '
+                                'lvl_<name>.xrsc + .xznes for the Xbox, each built for its own game. Import both into '
+                                'the RDR Modding Studio: it uses each as it is, nothing converted')])
     level_target: StringProperty(name='Other platform\'s bundle', subtype='FILE_PATH',
                                  description='Writing the level for the platform it was not imported from: that '
                                              'platform\'s lvl_<name>.rsc / .xrsc, with its zone files beside it. Empty: '
@@ -1476,15 +1529,47 @@ class EXPORT_OT_rdr_folder(bpy.types.Operator):
         items=[('SINGLE', 'Singleplayer', 'One level, under its own name or the Export as level name'),
                ('SHOWDOWN', 'Showdown', 'Two levels: <name>2 and <name>4 (the 2 and 4 player archives)')])
     level_rename: StringProperty(
-        name='Export as level',
+        name='Export as level', update=lambda self, context: _level_name_update(self, context),
         description='Write the scene as another level (lvl_ranch2, lvl_bridge2 ...): the level it was imported from, '
                     'with its geometry, collision, paths, volumes, spawns, lights and shadows, renamed to this one, '
                     'into a folder of that name. That level keeps its own missions (enemies, scripts, duels, films). '
                     'Put the folder\'s files into that level\'s .dat folder. Empty: the level keeps its own name')
-    level_collision: BoolProperty(name='Collision for new meshes', default=True,
-                                  description='New meshes are solid in the game (players, enemies, horses, bullets and '
-                                              'the camera stop on them). Meshes named <name>_col or col_<name> are '
-                                              'collision only, not drawn: use one for a simpler shape')
+    level_fit: BoolProperty(name="Fit the game's memory", default=True,
+                            description='Keep the level as big as the shipped ones (about 4 MB): new meshes, collision '
+                                        'and textures past that are exported simplified (Decimate) and halved, which '
+                                        'can warp shapes and smear textures. Off: exported as they are -- a level much '
+                                        'bigger than the shipped ones may not load ("Heap overrun"). Meshes too big for '
+                                        'one piece and collision too big for one bound are cut up either way')
+    level_fit_xbox: BoolProperty(name='Fit the Xbox too', default=False,
+                                 description='Off: the Xbox .xrsc keeps every face and full-size texture (the Xbox '
+                                             'holds more than the PS2; the largest it ships is 4.1 MB, how far past '
+                                             'that it goes is being tested). On: it is fitted as the PS2 one is')
+    level_collision: BoolProperty(name='Auto collision generator', default=True,
+                                  description='On: collision is generated from the new meshes, so players, enemies, '
+                                              'horses, bullets and the camera stop on them (with Simplify: welded, '
+                                              'ramps over steps and curbs, bushes as blocks). Off: none is generated '
+                                              '-- only meshes named <name>_col or col_<name> collide (collision only, '
+                                              'not drawn); make the rest with the Studio Collision creator. An '
+                                              'export writes the level collision anew, so collision added in the '
+                                              'Studio is replaced by the next export')
+    level_fit_ask: BoolProperty(
+        name='Ask before simplifying', default=True,
+        description='When the new meshes are more than the level holds, stop and show how much room there is and '
+                    'how far over, then Decimate them to make room or export them as they are, as you choose')
+    level_mesh_fit_off: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    level_merge_xbox: StringProperty(default='', options={'HIDDEN', 'SKIP_SAVE'})
+    level_two_sided: BoolProperty(
+        name='Walls from both sides (Xbox)', default=False,
+        description='The Xbox level draws each wall from both sides: a model made of single panels (a building '
+                    'seen only from outside in the game it came from) shows nothing from inside otherwise -- the game '
+                    'draws a face from its front only. Much more mesh (a mansion level: 9 MB to 12 MB, untested '
+                    'whether the Xbox holds that). Not on the PS2 (it has not the room)')
+    level_collision_simplify: BoolProperty(
+        name='Simplify generated collision', default=True,
+        description='Collision made from cleaned-up copies of the meshes, far lighter on the game: seams welded, '
+                    'small loose parts (under half a metre: trims, ornaments, leaves) left out, and flat walls and '
+                    'floors merged into a few big faces -- no shape lost where it matters. Decimate only if it is '
+                    'still more than a level holds. Off: every face of the meshes collides')
     remove_deleted: BoolProperty(name='Remove deleted meshes', default=True,
                                  description='Meshes of the level no longer in the scene draw nothing in the game')
 
@@ -1498,15 +1583,47 @@ class EXPORT_OT_rdr_folder(bpy.types.Operator):
             lay.row().prop(self, 'level_platform', expand=True)
             lay.prop(self, 'level_source')
             lay.row().prop(self, 'level_mode', expand=True)
-            lay.prop(self, 'level_rename', text='Export as level' if self.level_mode == 'SINGLE' else 'Map name (no 2 / 4)')
+            imported = any(o.get('rdr_chunk') and os.path.basename(str(o.get('rdr_bundle', ''))).lower()
+                           .startswith('lvl_') for o in context.scene.objects)
+            if not imported and not self.level_source.strip():
+                lay.label(text='New level (from no level bundle)', icon='ADD')
+                lay.prop(self, 'level_rename', text='Level name' if self.level_mode == 'SINGLE' else 'Map name (no 2 / 4)')
+            else:
+                lay.prop(self, 'level_rename', text='Export as level' if self.level_mode == 'SINGLE' else 'Map name (no 2 / 4)')
+            problem = level_id_problem(self.level_rename, self.level_mode == 'SHOWDOWN')
+            col = lay.column(align=True)
+            col.scale_y = 0.8
+            if problem:
+                col.label(text=problem, icon='ERROR')
+            elif self.level_mode == 'SHOWDOWN':
+                col.label(text='Showdown map: a level id of up to 7 characters (lvl_ + 7; the 2 / 4 is added)', icon='INFO')
+            else:
+                col.label(text='Single player level: a level id of up to 8 characters (lvl_ + 8)', icon='INFO')
             prefs = addon_prefs()
             if prefs is not None:
                 box = lay.box()
                 box.label(text='Unedited game, for the other platform:')
-                box.prop(prefs, 'ps2_reference' if self.level_platform == 'PS2' else 'xbox_reference', text='')
+                if self.level_platform == 'BOTH':
+                    box.prop(prefs, 'ps2_reference', text='PS2')
+                    box.prop(prefs, 'xbox_reference', text='Xbox')
+                else:
+                    box.prop(prefs, 'ps2_reference' if self.level_platform == 'PS2' else 'xbox_reference', text='')
                 box.prop(self, 'level_target', text='or its bundle')
             lay.prop(self, 'level_texture_size')
+            lay.prop(self, 'level_fit')
+            if self.level_fit:
+                row = lay.row()
+                row.separator(factor=2.0)
+                row.prop(self, 'level_fit_ask')
+            if self.level_platform != 'PS2':
+                lay.prop(self, 'level_fit_xbox')
             lay.prop(self, 'level_collision')
+            if self.level_collision:
+                row = lay.row()
+                row.separator(factor=2.0)
+                row.prop(self, 'level_collision_simplify')
+            if self.level_platform != 'PS2':
+                lay.prop(self, 'level_two_sided')
             lay.prop(self, 'remove_deleted')
             return
         if self.bundle_type == 'CHARACTER':
@@ -1707,7 +1824,170 @@ def _finish_rename(rename, dest, want_ps2, notes):
                      'the name to lvl_ + up to 7 letters + the digit, e.g. lvl_mymap2')
 
 
+def _level_name_update(self, context):
+    # "mymap" -> "lvl_mymap", as the game names every level (set once: the update sees lvl_ the second time)
+    v = self.level_rename.strip()
+    if v and not v.lower().startswith('lvl_'):
+        self.level_rename = 'lvl_' + v
+
+
+def level_id_problem(name, showdown):
+    """Why a level name is not one the game can find, or ''. The game finds a level's archive by its name with lvl_
+    cut off, at most 8 characters: a Showdown map's id is up to 7 (its .dat files add the 2 / 4: lvls_m2/<id>2.dat),
+    a single player level's up to 8 (lvls_sng/<id>.dat)."""
+    import re as _re
+    v = _re.sub(r'\.(x?rsc)$', '', (name or '').strip(), flags=_re.I).lower()
+    if not v:
+        return ''
+    ident = v[4:] if v.startswith('lvl_') else v
+    if showdown:
+        ident = _re.sub(r'[24]$', '', ident)
+    if not _re.fullmatch(r'[a-z0-9_]+', ident or '-'):
+        return 'Letters, digits and _ only (lvl_mymap)'
+    limit = 7 if showdown else 8
+    if len(ident) > limit:
+        return (f'Too long: the level id "{ident}" has {len(ident)} characters, '
+                f'{"a Showdown map" if showdown else "a single player level"} up to {limit}')
+    return ''
+
+
+_PENDING_FIT = {}  # the export that stopped to ask (RDR_OT_level_fit_ask): its settings and the sizes
+
+
 def _export_level(self, context, folder, selected):
+    """_export_level_all, stopping to ask when the new meshes are more than the level holds (Ask before simplifying):
+    a dialog shows the room and how far over, and runs the export again as chosen."""
+    from . import levelexport
+    try:
+        result = _export_level_all(self, context, folder, selected)
+    except levelexport.NeedsFit as e:
+        kw = {}
+        for p in self.properties.bl_rna.properties:
+            if p.identifier == 'rna_type' or p.is_readonly or p.type in ('POINTER', 'COLLECTION'):
+                continue
+            v = getattr(self, p.identifier)
+            kw[p.identifier] = set(v) if isinstance(v, set) else v
+        xbox_done = ''
+        if self.level_platform == 'BOTH' and e.ps2:
+            # an export for both games writes the Xbox level first: it is finished already. Only the PS2 one is
+            # asked about (and written again as chosen, its bound file then merged with the Xbox one's)
+            xbox_done = os.path.join(folder, 'Xbox')
+            kw.update(level_platform='PS2', directory=os.path.join(folder, 'PS2'), level_merge_xbox=xbox_done)
+        _PENDING_FIT.clear()
+        _PENDING_FIT.update(kwargs=kw, total=e.total, budget=e.budget, faces=e.faces, ps2=e.ps2, xbox_done=xbox_done)
+        if xbox_done:
+            self.report({'INFO'}, f'The Xbox level is written ({xbox_done}); the PS2 one waits for your choice')
+        bpy.ops.rdr.level_fit_ask('INVOKE_DEFAULT')
+        return {'CANCELLED'}
+    if result == {'FINISHED'} and self.level_merge_xbox and os.path.isdir(self.level_merge_xbox):
+        n = levelexport.merge_bnds(folder, self.level_merge_xbox)
+        if n:
+            self.report({'INFO'}, f'{n} bound file(s) carry both games\' chunk numbers, in both folders')
+    return result
+
+
+class RDR_OT_level_fit_ask(bpy.types.Operator):
+    """The level's new meshes are more than the game holds: simplify them to fit, or export them as they are"""
+    bl_idname = 'rdr.level_fit_ask'
+    bl_label = 'The level is too big for the game'
+    bl_options = {'INTERNAL'}
+    choice: EnumProperty(name='', default='FIT', items=[
+        ('FIT', 'Continue: Decimate to make room', 'Simplified copies of the new meshes (Decimate) are exported, '
+                                                   'until they fit'),
+        ('ASIS', 'Continue without decimating', 'Every face exported: the level may not load ("Heap overrun")'),
+        ('CANCEL', 'Cancel', 'This level is not written (in an export for both games the Xbox level is written '
+                             'already and kept)')])
+
+    def invoke(self, context, event):
+        if not _PENDING_FIT:
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=560, confirm_text='OK')
+
+    def _cancelled(self):
+        done = _PENDING_FIT.get('xbox_done')
+        _PENDING_FIT.clear()
+        if done:
+            self.report({'INFO'}, f'PS2 level not written; the Xbox level is finished in {done}')
+        else:
+            self.report({'INFO'}, 'Export cancelled: nothing written')
+        return {'CANCELLED'}
+
+    def cancel(self, context):
+        if _PENDING_FIT:
+            self._cancelled()
+
+    def draw(self, context):
+        f = _PENDING_FIT
+        total, budget = f['total'], f['budget']
+        over = total - budget
+        game = 'PS2' if f['ps2'] else 'Xbox'
+        col = self.layout.column(align=True)
+        col.label(text=f'The new meshes come to {total / 1024:,.0f} KB ({f["faces"]:,} faces).', icon='ERROR')
+        col.label(text=f'The {game} level holds about {budget / 1024:,.0f} KB of meshes (as the shipped levels).')
+        col.label(text=f'Over by {over / 1024:,.0f} KB ({over * 100 // budget}% too much): to fit, they are simplified '
+                       f'to about {max(1, int(budget / total * 95))}% of their faces.')
+        col.separator()
+        col.label(text='Textures and collision are fitted either way.', icon='INFO')
+        if f.get('xbox_done'):
+            col.label(text='The Xbox level is finished already: this is about the PS2 one.', icon='CHECKMARK')
+        # one under another: side by side the three long labels were squeezed to nothing (blank buttons)
+        col = self.layout.column(align=True)
+        col.separator()
+        col.prop(self, 'choice', expand=True)
+
+    def execute(self, context):
+        if self.choice == 'CANCEL':
+            return self._cancelled()
+        kw = dict(_PENDING_FIT.get('kwargs', {}))
+        if not kw:
+            return {'CANCELLED'}
+        kw['level_fit_ask'] = False
+        kw['level_mesh_fit_off'] = self.choice != 'FIT'
+        if self.choice == 'FIT' and not _PENDING_FIT.get('ps2'):
+            kw['level_fit_xbox'] = True
+        _PENDING_FIT.clear()
+        return bpy.ops.export_scene.rdr_folder(**kw)
+
+
+def _export_level_all(self, context, folder, selected):
+    # a brand-new level (nothing imported, no bundle picked): its .dat takes its name, so the game finds it only by an
+    # id that fits (a shipped level keeps its own archive: lvl_traingood is in traingoo.dat)
+    imported = any(o.get('rdr_chunk') and os.path.basename(str(o.get('rdr_bundle', ''))).lower().startswith('lvl_')
+                   for o in context.scene.objects)
+    problem = level_id_problem(self.level_rename, self.level_mode == 'SHOWDOWN')
+    if problem and (not imported and not self.level_source.strip() or problem.startswith('Letters')):
+        self.report({'ERROR'}, 'Level name: ' + problem)
+        return {'CANCELLED'}
+    if problem:
+        self.report({'WARNING'}, 'Level name: ' + problem + ' (fine only for a level the game has, in its own .dat)')
+    if self.level_platform == 'BOTH':
+        # each game's bundle built for it, each into a folder of its own (PS2, Xbox): import both into the RDR
+        # Modding Studio (each one's lvl_<name> folder goes into the same .dat)
+        result = {'CANCELLED'}
+        try:
+            from . import levelexport as _le_shared
+            _le_shared.SHARED = {}              # what both make the same (the collision): made once
+            for plat, sub in (('XBOX', 'Xbox'), ('PS2', 'PS2')):      # the Xbox first: done before the PS2 asks
+                self.level_platform = plat
+                os.makedirs(os.path.join(folder, sub), exist_ok=True)
+                result = _export_level_one(self, context, os.path.join(folder, sub), selected)
+                if result != {'FINISHED'}:
+                    break
+        finally:
+            self.level_platform = 'BOTH'
+            from . import levelexport as _le_shared
+            _le_shared.SHARED = None
+        if result == {'FINISHED'}:
+            from . import levelexport as _le
+            n = _le.merge_bnds(os.path.join(folder, 'PS2'), os.path.join(folder, 'Xbox'))
+            if n:
+                self.report({'INFO'}, f'{n} bound file(s) carry both games\' chunk numbers (resourceIndex PS2, '
+                                      'resourceIndexXbox Xbox), in both folders')
+        return result
+    return _export_level_one(self, context, folder, selected)
+
+
+def _export_level_one(self, context, folder, selected):
     from . import levelexport
     if context.mode != 'OBJECT':
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -1724,6 +2004,41 @@ def _export_level(self, context, folder, selected):
             base += '.xrsc'
         elif os.path.isfile(base + '.rsc'):
             base += '.rsc'
+    fresh = False
+    if not base and not found:
+        # no level imported and none picked: a brand-new level, named by "Level name"
+        name = re.sub(r'\.(x?rsc)$', '', self.level_rename.strip(), flags=re.I).lower()
+        if name and not name.startswith('lvl_'):
+            name = 'lvl_' + name
+        if not re.fullmatch(r'lvl_[a-z0-9_]+', name or ''):
+            self.report({'ERROR'}, 'A new level: type its name in "Level name" (lvl_mymap; a Showdown map without '
+                                   'the 2 / 4). To edit a shipped level instead, import it first or pick its bundle')
+            return {'CANCELLED'}
+        want_ps2 = self.level_platform == 'PS2'
+        from . import levelexport as _le
+        from .rdrformats import rsc as _rsc
+        pmt = []
+        for ref_stem in _le.PMT_LEVELS:
+            try:
+                ref = reference_level(ref_stem, want_ps2)
+            except (OSError, ValueError):
+                ref = ''
+            if ref:
+                pmt = [(c.tag, c.data) for c in _rsc.read_chunks(open(ref, 'rb').read()) if c.tag == 'PMT0']
+                if pmt:
+                    break
+        if not pmt:
+            self.report({'ERROR'}, f'A new level takes the game\'s surface types (wood, dirt, metal ...) from the '
+                                   f'unedited {"PS2" if want_ps2 else "Xbox"} game: set it in the add-on '
+                                   f'preferences (or "Unedited game" here)')
+            return {'CANCELLED'}
+        stem = re.sub(r'[24]$', '', name) if self.level_mode == 'SHOWDOWN' else name
+        base = _le.fresh_base(stem, want_ps2, pmt)
+        fresh = True
+        if not [o for o in selected if o.type == 'MESH']:
+            # nothing selected: every mesh of the scene that is not a character, layout or someone else's
+            selected = [o for o in context.scene.objects if o.type == 'MESH' and o.find_armature() is None
+                        and not o.get('_rdr_layout') and not o.get('rdr_chunk')]
     if not base:
         if len(found) != 1:
             self.report({'ERROR'}, 'Pick the level bundle it was imported from (Level bundle)' if not found else
@@ -1759,6 +2074,17 @@ def _export_level(self, context, folder, selected):
                                    f'{"ISO" if want_ps2 else "folder or image"}) in the export settings or the '
                                    f'add-on preferences, so its {stem}{ext} can be read')
             return {'CANCELLED'}
+    xbox_only = []
+    if want_ps2:
+        # objects in a collection named "... Xbox only ..." are left out of the PS2 level (it holds far less: the
+        # rest keeps more of its detail)
+        keep = []
+        for o in selected:
+            if any('xbox only' in c.name.lower() for c in getattr(o, 'users_collection', ())):
+                xbox_only.append(o.name)
+            else:
+                keep.append(o)
+        selected = keep
     source_zones = ''
     if target:
         # the imported level's zone names (to match its meshes): beside it, else from its own unedited game
@@ -1777,10 +2103,34 @@ def _export_level(self, context, folder, selected):
     def pixels(image, bmat=None, name='', new=True):
         # new textures at most the level size set; a repainted one of the level keeps its own size
         side = int(self.level_texture_size) if new else texfix.MAX_SIDE
-        return texfix.pixels_for(image, bmat, name or image.name, dirs, fixed, texture_pixels, max_side=side)
+        rows = texfix.pixels_for(image, bmat, name or image.name, dirs, fixed, texture_pixels, max_side=side)
+        solid_here = bmat is not None and not material_uses_alpha(bmat)
+        if solid_here and (rows[..., 3] < 255).any():
+            # drawn solid in Blender: solid in the game (the picture's own alpha cut holes in walls and floors)
+            rows = rows.copy()
+            rows[..., 3] = 255
+            opaque.append(name or image.name)
+        return rows
+    opaque = []
+    # a picture drawn see-through by some exported materials and solid by others (the bundle holds one texture a
+    # name): the solid ones get a twin without alpha (material_textures: <name>_s) -- written solid for all, the
+    # see-through ones lost their alpha (2026-11-18); written see-through for all, it cut holes in walls
+    global _SOLID_TWINS
+    see, solid = set(), set()
+    _SOLID_TWINS = set()
+    for o in selected:
+        if o.type != 'MESH':
+            continue
+        for slot in o.material_slots:
+            m = slot.material
+            if m is not None:
+                (see if material_uses_alpha(m) else solid).update(n.lower() for n in material_textures(m)[:1])
+    twins = see & solid
     rename = re.sub(r'\.(x?rsc)$', '', self.level_rename.strip(), flags=re.I).lower()
     if rename and not rename.startswith('lvl_'):
         rename = 'lvl_' + rename
+    if fresh and self.level_mode != 'SHOWDOWN':
+        rename = ''                                     # the new level is made under its own name already
     if rename and not re.fullmatch(r'lvl_[a-z0-9_]+', rename):
         self.report({'ERROR'}, f'Export as level: {self.level_rename} is not a level name (lvl_ranch2, lvl_bridge2 ...)')
         return {'CANCELLED'}
@@ -1794,14 +2144,50 @@ def _export_level(self, context, folder, selected):
     if renames:
         import tempfile
         folder = tempfile.mkdtemp(prefix='rdr_rename_')
+    def fresh_extras(dest, stem):
+        # a brand-new level's other files (spawns, lights ...) from its kind of shipped level: lvls_sng the saloon,
+        # a Showdown half Ranch's of its player count
+        b_stem = levelexport.fresh_base_stem(stem, self.level_mode == 'SHOWDOWN')
+        try:
+            ref = reference_level(b_stem, want_ps2)
+        except (OSError, ValueError):
+            ref = ''
+        if not ref:
+            notes.append(f'{stem}: {b_stem} was not found in the unedited game, so it has no spawns, lights or paths '
+                         f'yet: add them in Blender (RDR Layout) or put the folder in a New .dat in the Studio')
+            return
+        got = levelexport.add_base_files(dest, stem, os.path.dirname(ref), b_stem)
+        notes.append(f'{stem}: spawns, AI spawn spots, duels, lights and the rest from {b_stem} ({len(got)} files; its collision left out): '
+                     'move them in Blender (RDR Layout) to fit the new level')
+    _SOLID_TWINS = twins
     try:
         written, notes = levelexport.export_level(context, folder, base, selected, export_model, material_image,
                                                   material_textures, pixels, self.remove_deleted,
                                                   collision=self.level_collision, target_path=target,
-                                                  source_zones=source_zones)
+                                                  fit=(self.level_fit if want_ps2 else self.level_fit_xbox) and
+                                                  not self.level_mesh_fit_off,
+                                                  ask_fit=self.level_fit_ask and not bpy.app.background,
+                                                  collision_fit=self.level_fit,
+                                                  # an Xbox level of its own (not fitted, not shared with a PS2 one):
+                                                  # room for more of the collision's small floor faces (steps)
+                                                  collision_budget=(levelexport.COLLISION_BUDGET_XBOX
+                                                                    if self.level_platform == 'XBOX' and
+                                                                    not self.level_fit_xbox and
+                                                                    not self.level_merge_xbox and
+                                                                    levelexport.SHARED is None else None),
+                                                  collision_simplify=self.level_collision_simplify,
+                                                  two_sided_walls=self.level_two_sided and not want_ps2,
+                                                  collision_extra=[o for o in context.scene.objects
+                                                                   if o.name in set(xbox_only)],
+                                                  source_zones=source_zones, fresh=fresh)
     except (ValueError, mod.FormatError) as e:
         self.report({'ERROR'}, str(e))
         return {'CANCELLED'}
+    finally:
+        _SOLID_TWINS = set()
+    if twins:
+        notes.append(f'{len(twins)} textures drawn see-through on some meshes and solid on others: the solid ones '
+                     f'take a twin written without alpha (<name>_s): ' + ', '.join(sorted(twins)[:6]))
     if renames:
         import shutil
         old = os.path.splitext(os.path.basename(target or base))[0]
@@ -1821,6 +2207,8 @@ def _export_level(self, context, folder, selected):
             dest = out_folder if os.path.basename(os.path.normpath(out_folder)).lower() == rename else \
                 os.path.join(out_folder, rename)
             names = levelexport.rename_level(exported, sources, old, rename, dest)
+            if fresh:
+                fresh_extras(dest, rename)
             _finish_rename(rename, dest, want_ps2, notes)
             if self.level_mode == 'SHOWDOWN' or re.fullmatch(r'lvl_[a-z0-9_]+[24]', rename):
                 gone = levelexport.strip_walkrun(dest, rename)
@@ -1837,6 +2225,18 @@ def _export_level(self, context, folder, selected):
             ', '.join(('lvls_m2/' if r.endswith('2') and self.level_mode == 'SHOWDOWN' else
                        'lvls_m4/' if r.endswith('4') and self.level_mode == 'SHOWDOWN' else '') + r[4:] + '.dat'
                       for r in renames) + ')'
+    if fresh and not renames:
+        stem = os.path.splitext(os.path.basename(base))[0]
+        dest = folder if os.path.basename(os.path.normpath(folder)).lower() == stem else os.path.join(folder, stem)
+        fresh_extras(dest, stem)
+        written = [os.path.join(stem, n) for n in sorted(os.listdir(dest))]
+    if xbox_only:
+        notes.append(f'{len(xbox_only)} objects in an "Xbox only" collection left out of the PS2 level (still '
+                     f'solid there: both games share one collision): ' + ', '.join(xbox_only[:8]))
+    if opaque:
+        notes.append(f'{len(set(opaque))} textures drawn solid (their pictures have alpha, but their materials do not '
+                     f'use it, so Blender shows them solid): written without it. Link the image\'s Alpha to the '
+                     f'shader\'s Alpha for a see-through one (leaves, railings)')
     for n in notes[1:] + fixed:
         self.report({'WARNING'}, n)
     self.report({'INFO'}, f'{", ".join(written[:12])}{" ..." if len(written) > 12 else ""} written to {folder}: {notes[0]}')
@@ -1872,14 +2272,16 @@ def menu_export(self, context):
 CLASSES = (RDRPreferences, RDRSceneItem, IMPORT_OT_rdr_model, IMPORT_OT_rdr_bundle, OBJECT_OT_rdr_copy_weights, OBJECT_OT_rdr_auto_rig,
            OBJECT_OT_rdr_make_skeleton, OBJECT_OT_rdr_update_weights, EXPORT_OT_rdr_skel,
            EXPORT_OT_rdr_model,
-           EXPORT_OT_rdr_folder)
+           EXPORT_OT_rdr_folder, RDR_OT_level_fit_ask)
 
 
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
-    from . import levelcollision
+    from . import levelcollision, movingparts, retarget
     levelcollision.register()
+    movingparts.register()
+    retarget.register()
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_export)
     bpy.types.VIEW3D_MT_object.append(menu_object)
@@ -1889,7 +2291,9 @@ def unregister():
     bpy.types.VIEW3D_MT_object.remove(menu_object)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
-    from . import levelcollision
+    from . import levelcollision, movingparts, retarget
+    retarget.unregister()
+    movingparts.unregister()
     levelcollision.unregister()
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

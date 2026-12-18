@@ -160,6 +160,17 @@ def is_collision(ob) -> bool:
     return ob.type == 'MESH' and (ob.rdr_collision.is_collision or n.endswith('_col') or n.startswith('col_'))
 
 
+def _flat_area(ps):
+    """Area of a face's corners (Newell's way: any 3 or more, in order)."""
+    x = y = z = 0.0
+    for k, a in enumerate(ps):
+        b = ps[(k + 1) % len(ps)]
+        x += (a[1] - b[1]) * (a[2] + b[2])
+        y += (a[2] - b[2]) * (a[0] + b[0])
+        z += (a[0] - b[0]) * (a[1] + b[1])
+    return 0.5 * (x * x + y * y + z * z) ** 0.5
+
+
 def shell_faces(context, obs, surfaces: dict) -> tuple:
     """(vertices in game space, [(corners, surface name)]) of objects as shown, in world space. A face takes its
     material slot's surface ("surface: <name>"), else its object's Surface setting."""
@@ -180,11 +191,22 @@ def shell_faces(context, obs, surfaces: dict) -> tuple:
                 local.append(index[key])
             flip = mw.determinant() < 0
             slots = [m for m in ob.data.materials]
+            # a face of more than 4 corners in Blender's own triangles (a fan from its first corner went outside a
+            # concave one -- an L-shaped floor -- and left holes)
+            tris_of = {}
+            if any(p.loop_total > 4 for p in me.polygons):
+                me.calc_loop_triangles()
+                for t in me.loop_triangles:
+                    if me.polygons[t.polygon_index].loop_total > 4:
+                        tris_of.setdefault(t.polygon_index, []).append(list(t.vertices))
             for poly in me.polygons:
-                ids = [local[i] for i in poly.vertices]
                 mat = slots[poly.material_index] if poly.material_index < len(slots) else None
                 surf = mat.get('rdr_surface') if mat is not None and mat.get('rdr_surface') else ob.rdr_collision.surface
-                faces.append((ids[::-1] if flip else ids, surf or 'default'))
+                for vs in tris_of.get(poly.index, [list(poly.vertices)]):
+                    ids = [local[i] for i in vs]
+                    if len(set(ids)) < 3 or _flat_area([verts[i] for i in ids]) < 1e-4:
+                        continue                # no area (corners on a line, welded together): no direction to push
+                    faces.append((ids[::-1] if flip else ids, surf or 'default'))
         finally:
             ev.to_mesh_clear()
     return verts, faces
@@ -214,6 +236,82 @@ def build_bound(context, obs, pmt_by_name: dict) -> bytes:
         raise ValueError(f'{", ".join(o.name for o in obs)[:60]}: {len(out)} faces / {len(verts)} points is more than a '
                          'bound holds (65,535): use a simpler collision mesh')
     return bnd_write.write(verts, out, surfaces)
+
+
+BOUND_FACES = 2500  # faces in one bound written for new collision (the shipped ones mostly up to ~2,500; largest 12,751)
+MAX_SHORT_SIDE = 25.0  # metres: a bound's shortest side at most (its skin: 3.5% of it, as the shipped ones)
+
+
+def is_wall(verts, cs) -> bool:
+    """A face standing up (game y is up): its normal within 17 degrees of level."""
+    a, b, c = verts[cs[0]], verts[cs[1]], verts[cs[2]]
+    u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+    n = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+    ln = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5
+    return ln > 1e-12 and abs(n[1]) / ln < 0.3
+
+
+def build_bounds(context, obs, pmt_by_name: dict, max_faces: int = BOUND_FACES, walls_both: bool = False) -> list:
+    """build_bound for collision of any size: its faces cut into pieces by place (halved along the longest side
+    until each holds at most max_faces) and one BND0 each -- one bound holds 65,535 points at most, and a level's
+    whole new collision in one was left out, so the level had none (2026-11-17). walls_both: walls collide from
+    both sides (a face collides from its front only: a building of single panels let the player walk out through
+    its walls from inside). -> [BND0 bytes]."""
+    from .rdrformats import bnd_write
+    # each object its own bounds (a building, a fence, the ground ...), as the shipped levels have them: one bound
+    # for a whole level's collision was coarse (2026-11-18)
+    verts, faces, todo = [], [], []
+    for ob in obs:
+        v, f = shell_faces(context, [ob], {})
+        off = len(verts)
+        verts += v
+        grp = [([i + off for i in cs], surf) for cs, surf in f]
+        if walls_both:
+            grp += [(list(cs[::-1]), surf) for cs, surf in grp if len(cs) >= 3 and is_wall(verts, cs)]
+        if grp:
+            todo.append(grp)
+            faces += grp
+    if not faces:
+        return []
+    pieces = []
+    while todo:
+        part = todo.pop()
+        # small enough, and compact: a bound's skin is 3.5% of its shortest side (the shipped ones up to 0.86 m) --
+        # one 136 m tall (a sun plane high above the town) had a 4.8 m skin and flung the player away (2026-11-17)
+        pv = [verts[i] for cs, _s in part for i in cs]
+        short = min(max(v[a] for v in pv) - min(v[a] for v in pv) for a in range(3)) if pv else 0.0
+        if len(part) <= max_faces and (short <= MAX_SHORT_SIDE or len(part) < 2):
+            pieces.append(part)
+            continue
+        cents = [[sum(verts[i][a] for i in cs) / len(cs) for a in range(3)] for cs, _s in part]
+        axis = max(range(3), key=lambda a: max(c[a] for c in cents) - min(c[a] for c in cents))
+        order = sorted(range(len(part)), key=lambda k: cents[k][axis])
+        half = len(order) // 2
+        todo += [[part[k] for k in order[:half]], [part[k] for k in order[half:]]]
+    out = []
+    for part in pieces:
+        used, local = {}, []
+        surfaces, polys, mats = [], [], []
+        for cs, surf in part:
+            num = pmt_by_name.get(surf.lower(), pmt_by_name.get('default', 1))
+            if num not in surfaces:
+                surfaces.append(num)
+            ids = []
+            for i in cs:
+                if i not in used:
+                    used[i] = len(local)
+                    local.append(verts[i])
+                ids.append(used[i])
+            polys.append(ids)
+            mats.append(surfaces.index(num))
+        fs = []
+        for poly, m in zip(polys, mats):
+            fs += bnd_write.faces_from_polygons(local, [poly], m)
+        if fs:
+            leaf, split = bnd_write.LIGHT_LEAF
+            out.append(bnd_write.write(local, fs, surfaces, leaf_faces=leaf, min_split=split))
+    return out
 
 
 def empty_bound() -> bytes:
