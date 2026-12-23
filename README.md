@@ -10,8 +10,8 @@ RDR-XBERecomp PC port):
   it; *Update RDR Weights to Skeleton* redoes the weights after you move joints.
 - **Levels**: import a level's bundle (meshes, textures, collision, spawn points, paths, boxes), edit it, and export
   it back for either platform.
-- **Animations**: put FBX animations from other rigs (Unity humanoid, Mixamo, Biped, another RDR character) onto
-  an RDR character, with feet kept planted, and export a character's animation as an FBX that RDR Modding Studio
+- **Animations**: put FBX animations from other rigs (Unity humanoid, Mixamo, Biped, another RDR character) and
+  Call of Duty clips (`.seanim`, as Greyhound exports them) onto an RDR character, with feet kept planted, and export a character's animation as an FBX that RDR Modding Studio
   imports into the game.
 - **Models and textures**: `.mod` / `.xmod` (versions 2.00 / 2.10 / 2.12, byte-exact on every shipped model it reads),
   `.tex` / `.xtex`, `.skel`.
@@ -53,6 +53,8 @@ MENUS IT ADDS
     (.xtex / .tex textures import directly too)
     Animation onto RDR character (.fbx)               FBX animations put on the selected RDR character, one action
                                                       each (needs an RDR character selected)
+    CoD animation onto RDR character (.seanim)        Greyhound .seanim clips put on the selected RDR character;
+                                                      needs the clips' model (.semodel, Greyhound: tick SEModel)
   File > Export
     Red Dead Revolver (.mod / .xmod)                  a single model, version 2.12 / 2.10 / 2.00
     Red Dead Revolver folder (models + textures)      the selected meshes joined into one model + its textures
@@ -88,6 +90,9 @@ PUTTING AN ANIMATION ON A CHARACTER
   3. To take one into the game: play that action, then Export Animation for RDR Studio (.fbx), and import that file
      in RDR Modding Studio's Animations tab. Use this export rather than Blender's own FBX export: that one adds
      extra "_end" bones and faces the character the other way.
+  Call of Duty clips work the same way through File > Import > CoD animation onto RDR character (.seanim).
+  Export the clips from Greyhound with SEModel ticked, and the character model too: the importer needs its
+  .semodel (it finds it in Greyhound's xmodels folder by itself, or pick it as "CoD model").
 
 EDITING A LEVEL (Xbox)
   Import lvl_<name>.xrsc (keep lvl_<name>.xznes beside it so meshes get names), edit, select any NEW meshes, then

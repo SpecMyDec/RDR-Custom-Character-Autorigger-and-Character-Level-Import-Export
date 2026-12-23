@@ -9,7 +9,7 @@ so its imports and these line up.
 bl_info = {
     "name": "Red Dead Revolver models (.mod / .xmod)",
     "author": "RDR-ModTools",
-    "version": (0, 31, 5),
+    "version": (0, 32, 0),
     "blender": (3, 6, 0),
     "location": "File > Import / Export > Red Dead Revolver",
     "description": "Import and export Red Dead Revolver .mod / .xmod models (2.00, 2.10, 2.12) with their .skel",
@@ -239,6 +239,11 @@ def make_material(src, tex_dirs, images=None):
                 break
         if 'Roughness' in bsdf.inputs:
             bsdf.inputs['Roughness'].default_value = 0.5
+        # Solid view draws with the material's Viewport Display, not the shader: Blender's defaults there (roughness
+        # 0.4, specular 0.5) made every character look glossy. Matte like the game, a shine only where it has one.
+        mat.metallic = 0.0
+        mat.specular_intensity = s
+        mat.roughness = 1.0 - 0.5 * s
     if src.textures and bsdf:
         name = src.textures[0]
         image = None
@@ -345,11 +350,17 @@ def import_model(context, path, skeleton_path, mode, attach_bone, tex_dir, make_
     nbones = m.header_totals[2] if m.header_totals else 1
     if sk and relative:
         bone_pos = [b.position for b in sk.bones]
+    attached_to = ''
     if sk and nbones <= 1 and attach_bone and (relative or is_attachment(stem)):
-        # hats and faces: one matrix, relative to the head (Xbox too: aka's hat spans y 0.01 to 0.26)
+        # hats and faces: one matrix, relative to the head (Xbox too: aka's hat spans y 0.01 to 0.26), or to the
+        # bone the character's .swt hangs its hat from (np3's back)
         hi = sk.index(attach_bone)
+        if hi < 0 and attach_bone != 'head':
+            attach_bone = 'head'
+            hi = sk.index(attach_bone)
         if hi >= 0:
             bone_pos = [sk.bones[hi].position] * max(len(sk.bones), 1)
+            attached_to = attach_bone
     tris, mats = builder.triangles_of(m, bone_pos)
 
     # Blender vertices: one per stored position and bone (a bone relative position means another point per bone)
@@ -375,6 +386,8 @@ def import_model(context, path, skeleton_path, mode, attach_bone, tex_dir, make_
     context.collection.objects.link(ob)
     ob['rdr_version'] = m.version
     ob['rdr_source'] = path
+    if attached_to:
+        ob['rdr_attach_bone'] = attached_to  # the export hangs it on the same bone
 
     tex_dirs = [tex_dir, os.path.dirname(path), os.path.join(os.path.dirname(path), '..', 'textures')]
     for src in mats:
@@ -449,8 +462,11 @@ class IMPORT_OT_rdr_model(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         sk = bpy.path.abspath(self.skeleton) if self.skeleton else find_skeleton(
             self.filepath, [bpy.path.abspath(self.skeleton_dir)])
+        on = self.attach_bone
+        if on == 'head' and os.path.basename(self.filepath).lower().startswith('hat_'):
+            on = hat_bone(self.filepath, [bpy.path.abspath(self.skeleton_dir)]) or on  # np3's back, ani's hat01
         try:
-            ob = import_model(context, self.filepath, sk, self.mode, self.attach_bone,
+            ob = import_model(context, self.filepath, sk, self.mode, on,
                               bpy.path.abspath(self.texture_dir), self.armature)
         except mod.FormatError as e:
             self.report({'ERROR'}, f'{os.path.basename(self.filepath)}: {e}')
@@ -500,6 +516,9 @@ def import_bundle(context, path, skeleton_path='', skeleton_dir='', lods='NEAR',
     zones = levelexport.zone_names(os.path.dirname(path), ps2, stem) if is_level else {}
     if zones:
         entries = [(t, n, zones.get(n, nm)) for t, n, nm in entries]
+    # the bone the character's .swt hangs its hat from (np3, twg: spine_02; ani: hat01; own07: wrist_r)
+    hat = '' if is_level or not any(n.lower().startswith('hat_') for t, _k, n in entries if t == 'MOD0') \
+        else hat_bone(path, [skeleton_dir])
     obs, shared = [], {}
     for tag, num, name in entries:
         if tag != 'MOD0' or not 0 < num <= len(chunks):
@@ -520,7 +539,8 @@ def import_bundle(context, path, skeleton_path='', skeleton_dir='', lods='NEAR',
             if mesh.format != 0x112 and mesh.flags:
                 m.header_totals = m.header_totals[:2] + (mesh.flags,) + m.header_totals[3:]  # the skeleton's bones
             mode = 'MODEL'
-        ob = import_model(context, path, sk_path if sk else '', mode, 'head', '', False, m=m, stem=name,
+        on = hat if hat and name.lower().startswith('hat_') else 'head'
+        ob = import_model(context, path, sk_path if sk else '', mode, on, '', False, m=m, stem=name,
                           images=images, armature=arm, materials=shared)
         ob['rdr_bundle'] = path
         ob['rdr_chunk'] = num
@@ -1112,9 +1132,56 @@ def export_skeleton(obs, skeleton_path):
     return None
 
 
+def hat_bone(model_path, extra_dirs=()):
+    """The bone the game hangs a character's hat from: HatBone in its .swt (SwatCreatureType; HatOffset is 0 0 0 on
+    every shipped one). Most say head; np3, twg, tw7 and mtwg sling it on their back (spine_02), ani on hat01, own07
+    carries it (wrist_r). '' when no .swt is found. The .swt is looked for under the model's code, then under any
+    character whose .cr renders that model."""
+    code = model_code(os.path.splitext(os.path.basename(model_path))[0].lower())
+    if code.endswith('_lods'):
+        code = code[:-5]
+    dirs = [os.path.dirname(model_path)] + [d for d in list(extra_dirs) + [character_dir()] if d]
+    dirs = [d for d in dict.fromkeys(dirs) if os.path.isdir(d)]
+
+    def read(name):
+        for d in dirs:
+            p = os.path.join(d, name + '.swt')
+            if os.path.isfile(p):
+                m = re.search(r'^\s*HatBone\s+(\S+)', open(p, errors='ignore').read(), re.M)
+                if m:
+                    return m.group(1)
+        return ''
+    found = read(code)
+    if found:
+        return found
+    for d in dirs:
+        for name in sorted(os.listdir(d)):
+            if not name.lower().endswith('.cr'):
+                continue
+            try:
+                text = open(os.path.join(d, name), errors='ignore').read()
+            except OSError:
+                continue
+            render = re.search(r'FileNameRender\s+(\S+)', text)
+            if render and render.group(1).lower() == code:
+                found = read(name[:-3])
+                if found:
+                    return found
+    return ''
+
+
+def stored_attach_bone(obs, default):
+    """The bone an imported hat came in on (its rdr_attach_bone), when the export leaves the attach bone at head."""
+    if default != 'head':
+        return default
+    return next((str(o['rdr_attach_bone']) for o in obs if o.get('rdr_attach_bone')), default)
+
+
 def is_attachment(path):
+    """A rigid part in head-local space, hung on the head bone: a hat, a face, or one of a body's several heads (Sev's
+    sev_hd1 .. sev_hd7, which came in at the feet when only hats and faces counted)."""
     stem = os.path.splitext(os.path.basename(path))[0].lower()
-    return stem.startswith('hat_') or '_face' in stem
+    return stem.startswith('hat_') or '_face' in stem or re.search(r'_hd\d+(_|$)', stem) is not None
 
 
 def export_matrix(ob, keep_location, anchor=None):
@@ -1320,7 +1387,8 @@ class EXPORT_OT_rdr_model(bpy.types.Operator, ExportHelper):
         try:
             attached = self.attach == 'YES' or (self.attach == 'AUTO' and is_attachment(self.filepath))
             m = export_model(context, self.filepath, obs, self.version, self.mode, bpy.path.abspath(self.skeleton),
-                             self.attach_bone if attached else '', self.keep_location, blended=self.weights)
+                             stored_attach_bone(obs, self.attach_bone) if attached else '', self.keep_location,
+                             blended=self.weights)
         except mod.FormatError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -1676,7 +1744,7 @@ class EXPORT_OT_rdr_folder(bpy.types.Operator):
             groups = [(model_name(ob), [ob]) for ob in obs]
         for name, group in groups:
             path = os.path.join(folder, name + model_ext)
-            attach = self.attach_bone if is_attachment(path) else ''
+            attach = stored_attach_bone(group, self.attach_bone) if is_attachment(path) else ''
             label = name if self.join else group[0].name
             joined = None
             try:
@@ -2278,10 +2346,11 @@ CLASSES = (RDRPreferences, RDRSceneItem, IMPORT_OT_rdr_model, IMPORT_OT_rdr_bund
 def register():
     for c in CLASSES:
         bpy.utils.register_class(c)
-    from . import levelcollision, movingparts, retarget
+    from . import codanim, levelcollision, movingparts, retarget
     levelcollision.register()
     movingparts.register()
     retarget.register()
+    codanim.register()
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_export)
     bpy.types.VIEW3D_MT_object.append(menu_object)
@@ -2291,7 +2360,8 @@ def unregister():
     bpy.types.VIEW3D_MT_object.remove(menu_object)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
-    from . import levelcollision, movingparts, retarget
+    from . import codanim, levelcollision, movingparts, retarget
+    codanim.unregister()
     retarget.unregister()
     movingparts.unregister()
     levelcollision.unregister()

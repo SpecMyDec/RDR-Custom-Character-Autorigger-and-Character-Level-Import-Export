@@ -1,5 +1,5 @@
-"""Put an animation from another rig (an FBX from Unity, Mixamo, or the unity_anim_to_fbx converter; or another RDR
-character) onto a Red Dead Revolver character's armature.
+"""Put an animation from another rig (an FBX from Unity, Mixamo, or the unity_anim_to_fbx converter; a Call of Duty
+clip through codanim.py; or another RDR character) onto a Red Dead Revolver character's armature.
 
 How: each RDR bone is matched to a source bone by name (Unity humanoid, Mixamo and common names; same names for
 RDR to RDR). The RDR rig is first posed into the source's rest pose (arms hanging down -> the source's T-pose, bone
@@ -19,48 +19,48 @@ import bpy
 from bpy_extras.io_utils import ExportHelper
 from mathutils import Matrix, Quaternion, Vector
 
-SIDES = (('_l', 'left', 'l'), ('_r', 'right', 'r'))
+SIDES = (('_l', 'left', 'l', 'le'), ('_r', 'right', 'r', 'ri'))
 
 # RDR bone (with {s} for _l/_r) -> source names, normalized (lower case, letters and digits only, {S} = left/right,
-# {x} = l/r). The first a source has, and no earlier RDR bone took, wins; spine_02 is matched before spine_01.
+# {x} = l/r, {c} = le/ri as Call of Duty names them). The first a source has, and no earlier RDR bone took, wins; spine_02 is matched before spine_01.
 CANDIDATES = [
-    ('root', ['hips', 'pelvis', 'bip01pelvis', 'bippelvis']),
-    ('spine_02', ['upperchest', 'spine2', 'chest', 'spine1', 'spine02', 'bip01spine2', 'bip01spine1']),
-    ('spine_01', ['chest', 'spine1', 'spine', 'spine01', 'bip01spine1', 'bip01spine']),
-    ('neck_01', ['neck', 'neck1', 'neck01', 'bip01neck']),
-    ('head', ['head', 'bip01head']),
-    ('clavicle{s}', ['{S}shoulder', 'clavicle{x}', '{x}clavicle', 'shoulder{x}', 'bip01{x}clavicle']),
-    ('shoulder{s}', ['{S}upperarm', '{S}arm', 'upperarm{x}', '{x}upperarm', 'bip01{x}upperarm']),
-    ('elbow{s}', ['{S}lowerarm', '{S}forearm', 'forearm{x}', 'lowerarm{x}', '{x}forearm', 'bip01{x}forearm']),
-    ('wrist{s}', ['{S}hand', 'hand{x}', '{x}hand', 'bip01{x}hand']),
-    ('thumb_01{s}', ['{S}thumbproximal', '{S}handthumb1', 'thumb01{x}', 'thumb1{x}', 'bip01{x}finger0']),
-    ('thumb_02{s}', ['{S}thumbintermediate', '{S}handthumb2', 'thumb02{x}', 'thumb2{x}', 'bip01{x}finger01']),
-    ('thumb_03{s}', ['{S}thumbdistal', '{S}handthumb3', 'thumb03{x}', 'thumb3{x}', 'bip01{x}finger02']),
-    ('finger_11{s}', ['{S}indexproximal', '{S}handindex1', 'index01{x}', 'index1{x}', 'bip01{x}finger1']),
-    ('finger_12{s}', ['{S}indexintermediate', '{S}handindex2', 'index02{x}', 'index2{x}', 'bip01{x}finger11']),
-    ('finger_13{s}', ['{S}indexdistal', '{S}handindex3', 'index03{x}', 'index3{x}', 'bip01{x}finger12']),
-    ('finger_21{s}', ['{S}middleproximal', '{S}handmiddle1', 'middle01{x}', 'middle1{x}', 'bip01{x}finger2']),
-    ('finger_22{s}', ['{S}middleintermediate', '{S}handmiddle2', 'middle02{x}', 'middle2{x}', 'bip01{x}finger21']),
-    ('finger_23{s}', ['{S}middledistal', '{S}handmiddle3', 'middle03{x}', 'middle3{x}', 'bip01{x}finger22']),
-    ('finger_31{s}', ['{S}ringproximal', '{S}handring1', 'ring01{x}', 'ring1{x}', 'bip01{x}finger3']),
-    ('finger_32{s}', ['{S}ringintermediate', '{S}handring2', 'ring02{x}', 'ring2{x}', 'bip01{x}finger31']),
-    ('finger_33{s}', ['{S}ringdistal', '{S}handring3', 'ring03{x}', 'ring3{x}', 'bip01{x}finger32']),
-    ('finger_41{s}', ['{S}littleproximal', '{S}handpinky1', 'pinky01{x}', 'pinky1{x}', 'little1{x}',
+    ('root', ['jmainroot', 'hips', 'pelvis', 'bip01pelvis', 'bippelvis']),
+    ('spine_02', ['jspine4', 'upperchest', 'spine2', 'chest', 'spine1', 'spine02', 'bip01spine2', 'bip01spine1']),
+    ('spine_01', ['jspineupper', 'chest', 'spine1', 'spine', 'spine01', 'bip01spine1', 'bip01spine']),
+    ('neck_01', ['jneck', 'neck', 'neck1', 'neck01', 'bip01neck']),
+    ('head', ['jhead', 'head', 'bip01head']),
+    ('clavicle{s}', ['jclavicle{c}', '{S}shoulder', 'clavicle{x}', '{x}clavicle', 'shoulder{x}', 'bip01{x}clavicle']),
+    ('shoulder{s}', ['jshoulder{c}', '{S}upperarm', '{S}arm', 'upperarm{x}', '{x}upperarm', 'bip01{x}upperarm']),
+    ('elbow{s}', ['jelbow{c}', '{S}lowerarm', '{S}forearm', 'forearm{x}', 'lowerarm{x}', '{x}forearm', 'bip01{x}forearm']),
+    ('wrist{s}', ['jwrist{c}', '{S}hand', 'hand{x}', '{x}hand', 'bip01{x}hand']),
+    ('thumb_01{s}', ['jthumb{c}1', '{S}thumbproximal', '{S}handthumb1', 'thumb01{x}', 'thumb1{x}', 'bip01{x}finger0']),
+    ('thumb_02{s}', ['jthumb{c}2', '{S}thumbintermediate', '{S}handthumb2', 'thumb02{x}', 'thumb2{x}', 'bip01{x}finger01']),
+    ('thumb_03{s}', ['jthumb{c}3', '{S}thumbdistal', '{S}handthumb3', 'thumb03{x}', 'thumb3{x}', 'bip01{x}finger02']),
+    ('finger_11{s}', ['jindex{c}1', '{S}indexproximal', '{S}handindex1', 'index01{x}', 'index1{x}', 'bip01{x}finger1']),
+    ('finger_12{s}', ['jindex{c}2', '{S}indexintermediate', '{S}handindex2', 'index02{x}', 'index2{x}', 'bip01{x}finger11']),
+    ('finger_13{s}', ['jindex{c}3', '{S}indexdistal', '{S}handindex3', 'index03{x}', 'index3{x}', 'bip01{x}finger12']),
+    ('finger_21{s}', ['jmid{c}1', '{S}middleproximal', '{S}handmiddle1', 'middle01{x}', 'middle1{x}', 'bip01{x}finger2']),
+    ('finger_22{s}', ['jmid{c}2', '{S}middleintermediate', '{S}handmiddle2', 'middle02{x}', 'middle2{x}', 'bip01{x}finger21']),
+    ('finger_23{s}', ['jmid{c}3', '{S}middledistal', '{S}handmiddle3', 'middle03{x}', 'middle3{x}', 'bip01{x}finger22']),
+    ('finger_31{s}', ['jring{c}1', '{S}ringproximal', '{S}handring1', 'ring01{x}', 'ring1{x}', 'bip01{x}finger3']),
+    ('finger_32{s}', ['jring{c}2', '{S}ringintermediate', '{S}handring2', 'ring02{x}', 'ring2{x}', 'bip01{x}finger31']),
+    ('finger_33{s}', ['jring{c}3', '{S}ringdistal', '{S}handring3', 'ring03{x}', 'ring3{x}', 'bip01{x}finger32']),
+    ('finger_41{s}', ['jpinky{c}1', '{S}littleproximal', '{S}handpinky1', 'pinky01{x}', 'pinky1{x}', 'little1{x}',
                       'bip01{x}finger4']),
-    ('finger_42{s}', ['{S}littleintermediate', '{S}handpinky2', 'pinky02{x}', 'pinky2{x}', 'little2{x}',
+    ('finger_42{s}', ['jpinky{c}2', '{S}littleintermediate', '{S}handpinky2', 'pinky02{x}', 'pinky2{x}', 'little2{x}',
                       'bip01{x}finger41']),
-    ('finger_43{s}', ['{S}littledistal', '{S}handpinky3', 'pinky03{x}', 'pinky3{x}', 'little3{x}',
+    ('finger_43{s}', ['jpinky{c}3', '{S}littledistal', '{S}handpinky3', 'pinky03{x}', 'pinky3{x}', 'little3{x}',
                       'bip01{x}finger42']),
-    ('hip{s}', ['{S}upperleg', '{S}upleg', '{S}thigh', 'thigh{x}', 'upperleg{x}', '{x}thigh', 'bip01{x}thigh']),
-    ('knee{s}', ['{S}lowerleg', '{S}leg', '{S}calf', '{S}shin', 'shin{x}', 'calf{x}', 'lowerleg{x}', '{x}calf',
+    ('hip{s}', ['jhip{c}', '{S}upperleg', '{S}upleg', '{S}thigh', 'thigh{x}', 'upperleg{x}', '{x}thigh', 'bip01{x}thigh']),
+    ('knee{s}', ['jknee{c}', '{S}lowerleg', '{S}leg', '{S}calf', '{S}shin', 'shin{x}', 'calf{x}', 'lowerleg{x}', '{x}calf',
                  'bip01{x}calf']),
-    ('ankle{s}', ['{S}foot', 'foot{x}', '{x}foot', 'bip01{x}foot']),
-    ('toe{s}', ['{S}toes', '{S}toebase', '{S}toe', 'toe{x}', 'toes{x}', '{x}toe0', 'bip01{x}toe0']),
+    ('ankle{s}', ['jankle{c}', '{S}foot', 'foot{x}', '{x}foot', 'bip01{x}foot']),
+    ('toe{s}', ['jball{c}', '{S}toes', '{S}toebase', '{S}toe', 'toe{x}', 'toes{x}', '{x}toe0', 'bip01{x}toe0']),
 ]
 
 # the bone each RDR bone points at, for the rest-pose match
 AIM = {'spine_01': 'spine_02', 'spine_02': 'neck_01', 'neck_01': 'head'}
-for _s, _S, _x in SIDES:
+for _s, _S, _x, _c in SIDES:
     AIM.update({f'clavicle{_s}': f'shoulder{_s}', f'shoulder{_s}': f'elbow{_s}', f'elbow{_s}': f'wrist{_s}',
                 f'wrist{_s}': f'finger_21{_s}', f'thumb_01{_s}': f'thumb_02{_s}', f'thumb_02{_s}': f'thumb_03{_s}',
                 f'hip{_s}': f'knee{_s}', f'knee{_s}': f'ankle{_s}', f'ankle{_s}': f'toe{_s}'})
@@ -96,13 +96,13 @@ def match_bones(target, source):
         by_norm.setdefault(norm(n), n)
     used, out = set(), {}
     for pattern, cands in CANDIDATES:
-        sides = SIDES if '{s}' in pattern else (('', '', ''),)
-        for s, S, x in sides:
+        sides = SIDES if '{s}' in pattern else (('', '', '', ''),)
+        for s, S, x, c in sides:
             rdr = pattern.format(s=s)
             if rdr not in tnames:
                 continue
-            for c in cands:
-                src = by_norm.get(c.format(S=S, x=x))
+            for cand in cands:
+                src = by_norm.get(cand.format(S=S, x=x, c=c))
                 if src and src not in used:
                     out[rdr] = src
                     used.add(src)
@@ -192,8 +192,11 @@ def lock_feet(path, ground, lift=0.035, still=0.008, blend=4):
     return smooth, locked
 
 
-def retarget(context, target, source, action=None, frame_range=None, plant_feet=True, in_place=False, name=None):
-    """Bake source's animation onto the RDR armature target as a new action. Returns (action, report lines)."""
+def retarget(context, target, source, action=None, frame_range=None, plant_feet=True, in_place=False, name=None,
+             stance_fix=False):
+    """Bake source's animation onto the RDR armature target as a new action. Returns (action, report lines).
+    stance_fix: the feet's forward / back place taken from the source's stance (ankles from the hips, scaled), not
+    from its rest: for sources whose rest pose stands the feet off under the hips (a CoD bind pose: 8 cm behind)."""
     scene = context.scene
     if action is not None:
         source.animation_data_create()
@@ -246,7 +249,7 @@ def retarget(context, target, source, action=None, frame_range=None, plant_feet=
     ratio = t_hip_h / s_hip_h if s_hip_h > 1e-4 else 1.0
 
     legs = []
-    for s, _S, _x in SIDES:
+    for s, _S, _x, _c in SIDES:
         bones = (f'hip{s}', f'knee{s}', f'ankle{s}')
         if plant_feet and all(b in mapping for b in bones):
             legs.append(bones)
@@ -287,8 +290,15 @@ def retarget(context, target, source, action=None, frame_range=None, plant_feet=
     # where each ankle should be every frame: the source's ankle, scaled like the hips; planted stretches locked
     foot_path = {}
     locked = 0
+    fwd = Vector((0.0, 0.0, 0.0))
+    if stance_fix and 'hip_l' in t_head and 'hip_r' in t_head:
+        lat = t_head['hip_l'] - t_head['hip_r']
+        fwd = Vector((lat.x, lat.y, 0.0)).cross(Vector((0.0, 0.0, 1.0)))
+        fwd = fwd.normalized() if fwd.length > 1e-6 else Vector((0.0, 0.0, 0.0))
     for hip, knee, ankle in legs:
-        raw = [t_head[ankle] + (smp[ankle][1] - shift[fi] - s_head[ankle]) * ratio for fi, smp in enumerate(samples)]
+        fix = fwd * fwd.dot((s_head[ankle] - s_head['root']) * ratio - (t_head[ankle] - t_head['root']))
+        raw = [t_head[ankle] + fix + (smp[ankle][1] - shift[fi] - s_head[ankle]) * ratio
+               for fi, smp in enumerate(samples)]
         foot_path[ankle], n_locked = lock_feet(raw, t_head[ankle].z)
         locked += n_locked
     rot_keys = {n: [[], [], [], []] for n in order}
@@ -378,7 +388,7 @@ def retarget(context, target, source, action=None, frame_range=None, plant_feet=
     missing = [n for n, _ in CANDIDATES if '{s}' not in n and n not in mapping]
     for pattern, _ in CANDIDATES:
         if '{s}' in pattern:
-            missing += [pattern.format(s=s) for s, _S, _x in SIDES if pattern.format(s=s) not in mapping]
+            missing += [pattern.format(s=s) for s, _S, _x, _c in SIDES if pattern.format(s=s) not in mapping]
     missing = [m for m in missing if m in tb]
     report = [f'{new.name}: {len(mapping)} bones matched, frames {f0}-{f1}, size x{ratio:.2f}'
               + (f', feet planted ({locked} foot-frames locked to the ground)' if legs else '')]
@@ -691,6 +701,7 @@ def draw_panel(lay, context):
         box.label(text='They stay still while the skeleton moves')
         box.operator(OBJECT_OT_rdr_bind_meshes.bl_idname, icon='LINKED')
     lay.operator(IMPORT_OT_rdr_anim_fbx.bl_idname, icon='IMPORT', text='Import FBX Animations onto This')
+    lay.operator('import_anim.rdr_seanim_to_character', icon='IMPORT', text='Import CoD Animations (.seanim) onto This')
     box = lay.box()
     box.label(text='From a rig already in the scene:')
     box.prop(s, 'source')

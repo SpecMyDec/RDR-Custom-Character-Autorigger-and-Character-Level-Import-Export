@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.32.0
+
+- **Call of Duty animations onto RDR characters.** File > Import > **CoD animation onto RDR character (.seanim)**
+  puts clips exported by Greyhound (`.seanim`) on the selected RDR character, one action each, through the same
+  retarget as the FBX import (Keep feet planted, In place). A `.seanim` keeps mostly bone turns, so the clip needs the
+  skeleton of the model it was made for: its `.semodel`, exported from Greyhound with SEModel ticked. Leave **CoD
+  model** empty to have it found beside the clips (Greyhound's xmodels folder, a body model first); it is remembered
+  for the next import. Clips are placed from their `tag_origin` on the first frame, so walks start on the floor facing
+  forward and crawlers lie prone. **Stand it up** turns a clip that comes in lying along another axis.
+  The retarget now knows Call of Duty's bone names (`j_mainroot`, `j_hip_le`, `j_elbow_ri` ...) and evens out a
+  CoD rig's bind pose (feet behind the hips) before matching the legs.
+- **Hats hang where the game hangs them.** The importer reads the character's `.swt` (`HatBone`) instead of putting
+  every hat on the head: np3, twg, tw7 and mtwg wear theirs slung on the back (`spine_02`), ani on `hat01`, own07
+  carries it (`wrist_r`). The bone is kept on the hat (`rdr_attach_bone`), and both exporters hang it on the same bone
+  when their attach bone is left at `head`, so the hat goes back into the game where it came from.
+- **Sev's heads** (`sev_hd1` .. `sev_hd7`) are hung on the head bone like hats and faces. They used to come in at
+  the character's feet, and exported as if they were.
+- **No more glossy characters in Solid view.** Solid view draws a material's Viewport Display, not its shader, and
+  Blender's defaults there (roughness 0.4, specular 0.5) made every imported character look shiny. Imported materials
+  are now matte there too, with a shine only where the game gives the material one. The shader and the export are
+  unchanged.
+- tests/blender_seanim.py.
+
 ## 0.31.5
 
 - **Animations from other rigs onto RDR characters.** Select an RDR character (its armature, or any of its meshes) and
